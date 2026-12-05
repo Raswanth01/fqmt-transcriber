@@ -1,53 +1,93 @@
+# FQMT Transcriber
 
-# Gemini Dual-Engine Audio Transcriber
+An automated interview transcription and formatting tool built for the **Festember Quality Management Team (FQMT)** at NIT Trichy to streamline **Festember Zine** interviews.
 
-An advanced, responsive web application for high-precision audio transcription, translation, and comparative analysis using Google's Gemini models.
-
-![App Screenshot](screenshot.jpg)
-
-## 🚀 Features
-
-- **Dual-Model Comparison**: Transcribe audio simultaneously using `gemini-2.5-flash` and `gemini-3-flash-preview` to compare accuracy and temporal precision.
-- **Model Selection**: Choose to run **Both models**, **Gemini 2.5 Only**, or **Gemini 3 Only** to save resources or focus on specific outputs.
-- **Microphone Recording**: Capture audio directly from your microphone for instant transcription.
-- **Precise Timestamps**: Native support for `HH:MM:SS.mmm` format, ensuring synchronization with audio playback.
-- **Interactive Transcript**: Click any segment to instantly seek the audio player to that specific moment.
-- **Auto-Scroll**: The transcript automatically follows the audio playhead, highlighting the current active segment.
-- **Process Control**: Abort transcription requests instantly with a dedicated **Stop** button for each model.
-- **Lyric & Verbatim Mode**: Advanced prompting logic ensures repeated lines (choruses) and stuttering are transcribed exactly as spoken, preventing AI summarization or deduplication.
-- **Multi-Language Translation**: Translate generated transcripts into over 100 supported languages with a single click.
-- **Text-to-Speech (TTS)**: Listen to translated segments using high-quality neural voices.
-- **Flexible Input**: Upload local audio files, load via URL, or record directly.
-- **Pro Exports**: Export your transcripts in professional formats:
-  - **SRT**: Standard SubRip format for video subtitles.
-  - **LRC**: Lyric file format with precise timing (optimized for karaoke).
-  - **TXT**: Clean, readable text logs.
-  - **JSON**: Structured data for developers.
-
-## 🛠 Technology Stack
-
-- **Frontend**: React 19, TypeScript
-- **Styling**: Tailwind CSS
-- **AI Models**: 
-  - `gemini-3-flash-preview` (Reasoning & Transcription)
-  - `gemini-2.5-flash` (Transcription)
-  - `gemini-2.5-flash-preview-tts` (Speech Generation)
-- **APIs**: Google GenAI SDK (@google/genai)
-
-## 📖 How to Use
-
-1. **Load Audio**: Use the "Upload" button for local files, paste a link in the URL box, or click "Record" to capture your voice.
-2. **Select Model**: Choose whether to run Gemini 2.5, Gemini 3, or Both using the dropdown next to the Transcribe button.
-3. **Transcribe**: Click the "Transcribe" button. The panes will populate as the Gemini models process the audio. You can stop the process at any time if needed.
-4. **Navigate**: Use the built-in audio player. The transcript will highlight segments in real-time. Click any text to jump the audio to that part.
-5. **Translate & Listen**: Select a target language and hit "Translate". Once finished, click the speaker icon on translated segments to hear them.
-6. **Download**: Use the format buttons (Orig/Tran) at the top of each pane to save your work.
-
-## 📝 Notes
-
-- **API Key**: This app requires a valid Google Gemini API key configured in the environment.
-- **Precision**: Gemini 3 models generally provide superior temporal alignment for fast-paced speech. The app now includes specific instructions to enforce granular segmentation (< 7s) and prevent text grouping.
-- **Mobile Friendly**: The interface is fully responsive, supporting both desktop and mobile browsers.
+It accepts raw interview recordings (`.mp4` video or `.mp3` audio) alongside an optional questions sheet (`.docx`), transcribes the conversation with speaker labels (`Interviewer` / `Interviewee`), maps answers directly under their corresponding questions, provides click-to-seek audio playback for inline editing, and exports a clean, pure-black **Times New Roman** Word document (`.docx`).
 
 ---
-*Created by a Senior Frontend Engineer with ❤️ and Gemini.*
+
+## Features
+
+- **In-Browser Audio Compression:** Automatically extracts speech tracks from large `.mp4` videos or heavy audio files and compresses them to a lightweight **16 kHz mono MP3 (48 kbps)** directly inside the browser—no backend server or local FFmpeg setup needed.
+- **Question Sheet Alignment:** Upload an interview questions `.docx` file and the AI automatically organizes responses under their exact question headings (or generates topic headings if no file is uploaded).
+- **Speaker Diarization:** Distinguishes between **Interviewer** and **Interviewee** across Indian English and occasional Tamil terms.
+- **Interactive Transcript Review:**
+  - Click any **timestamp badge** (`01:24.500`) to jump the sticky audio player to that exact moment.
+  - Click any **question header** or **transcript block** to edit text inline before exporting.
+- **Executive `.docx` Export:** Generates a ready-to-submit Word document formatted in pure black **Times New Roman**, with numbered question headings (`Q1.`, `Q2.`), bold speaker labels, consecutive turns from the same speaker merged into single paragraphs, and all timestamps removed.
+
+---
+
+## Tech Stack
+
+- **Frontend:** React, TypeScript, Vite, Tailwind CSS
+- **AI Engine:** Google Gemini API (`@google/genai` — `gemini-3-flash-preview` / `gemini-2.5-flash`)
+- **In-Browser Audio Pipeline:** Web Audio API (`AudioContext` / `OfflineAudioContext`) + `@breezystack/lamejs`
+- **Document Processing:** `mammoth` (parses `.docx` question sheets) + `docx` & `file-saver` (generates `.docx` transcripts)
+
+---
+
+## Project Structure
+
+```text
+fqmt-transcriber/
+├── components/
+│   └── SegmentItem.tsx        # Editable question headers, timestamp seek buttons, and auto-resizing text blocks
+├── services/
+│   └── geminiService.ts       # Gemini API integration, structured JSON output, and friendly error mapping
+├── utils/
+│   ├── audioExtractor.ts      # Client-side MP4/audio to 16 kHz mono MP3 compressor with RAM cleanup
+│   └── exporters.ts           # Pure black Times New Roman .docx generator with speaker turn merging
+├── App.tsx                    # Main UI, upload/compression handlers, audio player sync, and state management
+├── index.tsx                  # React root entry point
+├── index.html                 # HTML entry point and styling setup
+├── types.ts                   # TypeScript interfaces for segments and transcription state
+├── vite.config.ts             # Vite bundler configuration and environment variable injection
+├── tsconfig.json              # TypeScript compiler configuration
+├── package.json               # Project dependencies and npm scripts
+├── metadata.json              # App metadata
+├── .env.example               # Safe environment variable template for contributors
+├── .env.local                 # Local API key configuration (ignored by Git)
+└── README.md                  # Project documentation
+
+## Step-by-Step Local Setup
+
+### Prerequisites
+- **Node.js (v18 or higher):** Download and install from [nodejs.org](https://nodejs.org/).
+- **Google Gemini API Key:** Get a free API key from [Google AI Studio](https://aistudio.google.com/apikey).
+
+### 1. Clone the Repository
+```bash
+git clone [https://github.com/Raswanth01/fqmt-transcriber.git](https://github.com/Raswanth01/fqmt-transcriber.git)
+cd fqmt-transcriber
+```
+
+### 2. Install Dependencies
+```bash
+npm install
+```
+
+### 3. Configure Environment Variables
+Create a `.env.local` file in the project root from `.env.example` and add your Gemini API key:
+
+**Mac / Linux / Git Bash:**
+```bash
+cp .env.example .env.local
+```
+
+**Windows PowerShell:**
+```powershell
+Copy-Item .env.example .env.local
+```
+
+Open `.env.local` and paste your key:
+```env
+GEMINI_API_KEY=your_actual_gemini_api_key_here
+```
+
+### 4. Start the Local Server
+```bash
+npm run dev
+```
+
+Open the local URL shown in your terminal (usually `http://localhost:3000` or `http://localhost:5173`) in your browser.

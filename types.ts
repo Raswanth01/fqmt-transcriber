@@ -1,8 +1,9 @@
-
 export interface TranscriptionSegment {
-  startTime: string; // Format like "00:00:00" or seconds
+  startTime: string;
   endTime: string;
   text: string;
+  question?: string;
+  speaker?: string;
   translatedText?: string;
   words?: TranscriptionSegment[];
 }

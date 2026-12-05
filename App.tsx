@@ -1,62 +1,27 @@
-import React, { useState, useRef, useEffect, useMemo } from 'react';
+import React, { useState, useRef, useMemo } from 'react';
+import mammoth from 'mammoth';
 import { AudioFileData, TranscriptionResult, TranscriptionSegment } from './types';
-import { transcribeAudio, translateSegments, timestampToSeconds } from './services/geminiService';
+import { transcribeAudio, timestampToSeconds } from './services/geminiService';
 import SegmentItem from './components/SegmentItem';
 import * as Exporters from './utils/exporters';
+import { extractCompressedMp3 } from './utils/audioExtractor';
 
-const LANGUAGES = [
-  "Afrikaans", "Albanian", "Amharic", "Arabic", "Armenian", "Azerbaijani",
-  "Basque", "Belarusian", "Bengali", "Bosnian", "Bulgarian", "Catalan",
-  "Cebuano", "Chichewa", "Chinese (Simplified)", "Chinese (Traditional)",
-  "Corsican", "Croatian", "Czech", "Danish", "Dutch", "English", "Esperanto",
-  "Estonian", "Filipino", "Finnish", "French", "Frisian", "Galician",
-  "Georgian", "German", "Greek", "Gujarati", "Haitian Creole", "Hausa",
-  "Hawaiian", "Hebrew", "Hindi", "Hmong", "Hungarian", "Icelandic", "Igbo",
-  "Indonesian", "Irish", "Italian", "Japanese", "Javanese", "Kannada",
-  "Kazakh", "Khmer", "Kinyarwanda", "Korean", "Kurdish (Kurmanji)", "Kyrgyz",
-  "Lao", "Latin", "Latvian", "Lithuanian", "Luxembourgish", "Macedonian",
-  "Malagasy", "Malay", "Malayalam", "Maltese", "Maori", "Marathi", "Mongolian",
-  "Myanmar (Burmese)", "Nepali", "Norwegian", "Odia (Oriya)", "Pashto",
-  "Persian", "Polish", "Portuguese", "Punjabi", "Romanian", "Russian",
-  "Samoan", "Scots Gaelic", "Serbian", "Sesotho", "Shona", "Sindhi", "Sinhala",
-  "Slovak", "Slovenian", "Somali", "Spanish", "Sundanese", "Swahili", "Swedish",
-  "Tajik", "Tamil", "Tatar", "Telugu", "Thai", "Turkish", "Turkmen",
-  "Ukrainian", "Urdu", "Uyghur", "Uzbek", "Vietnamese", "Welsh", "Xhosa",
-  "Yiddish", "Yoruba", "Zulu"
-].sort();
-
-/**
- * Robustly parses various timestamp formats into total seconds.
- * Relies on the shared logic from geminiService to ensure consistency.
- */
 export const parseTimestamp = (timestamp: string | number): number => {
   if (timestamp === undefined || timestamp === null) return 0;
   return timestampToSeconds(timestamp.toString());
 };
 
-/**
- * Ensures the correct MIME type is sent to Gemini based on file extension.
- * Supports both Audio and Video formats for audio extraction.
- */
 const getCorrectMimeType = (filename: string, originalType: string): string => {
   const ext = filename.split('.').pop()?.toLowerCase();
   switch (ext) {
-    // Audio
     case 'mp3': return 'audio/mp3';
     case 'wav': return 'audio/wav';
     case 'flac': return 'audio/flac';
     case 'aac': return 'audio/aac';
     case 'ogg': case 'oga': return 'audio/ogg';
     case 'm4a': return 'audio/mp4';
-    case 'aiff': case 'aif': return 'audio/aiff';
-    case 'opus': return 'audio/ogg';
-    // Video (Gemini extracts audio from these)
-    case 'mp4': return 'video/mp4';
-    case 'mov': return 'video/quicktime';
-    case 'mpeg': return 'video/mpeg';
-    case 'avi': return 'video/x-msvideo';
-    case 'mkv': return 'video/x-matroska';
     case 'webm': return originalType.startsWith('video/') ? 'video/webm' : 'audio/webm';
+    case 'mp4': return 'video/mp4';
   }
   if (originalType && (originalType.startsWith('audio/') || originalType.startsWith('video/'))) {
     return originalType;
@@ -64,168 +29,111 @@ const getCorrectMimeType = (filename: string, originalType: string): string => {
   return 'audio/mp3';
 };
 
-type ModelSelection = 'both' | 'left' | 'right';
-
 const App: React.FC = () => {
   const [audioFile, setAudioFile] = useState<AudioFileData | null>(null);
-  const [urlInput, setUrlInput] = useState("");
-  const [isFetchingUrl, setIsFetchingUrl] = useState(false);
-  const [targetLang, setTargetLang] = useState("Indonesian");
-  const [currentTime, setCurrentTime] = useState(0);
-  const [isFullscreen, setIsFullscreen] = useState(false);
-  const [granularity, setGranularity] = useState<'line' | 'word'>('line');
-  const [modelSelection, setModelSelection] = useState<ModelSelection>('both');
-  const [languageHint, setLanguageHint] = useState("");
-  
-  // Recording State
-  const [isRecording, setIsRecording] = useState(false);
-  const [recordingTime, setRecordingTime] = useState(0);
+  const [isCompressing, setIsCompressing] = useState(false);
+  const [questionsText, setQuestionsText] = useState<string>("");
+  const [questionsFileName, setQuestionsFileName] = useState<string>("");
 
-  const [results, setResults] = useState<{
-    left: TranscriptionResult;
-    right: TranscriptionResult;
-  }>({
-    left: { modelName: 'gemini-2.5-flash', segments: [], loading: false },
-    right: { modelName: 'gemini-3-flash-preview', segments: [], loading: false },
+  const [currentTime, setCurrentTime] = useState(0);
+  const [modelName, setModelName] = useState<string>('gemini-3-flash-preview');
+  const [languageHint, setLanguageHint] = useState("Indian English with occasional Tamil");
+  const [showSettings, setShowSettings] = useState(false);
+
+  const [result, setResult] = useState<TranscriptionResult>({
+    modelName: 'gemini-3-flash-preview',
+    segments: [],
+    loading: false,
   });
 
-  const [lastInteractedSide, setLastInteractedSide] = useState<'left' | 'right' | null>(null);
+  const [isManualSeek, setIsManualSeek] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const questionsInputRef = useRef<HTMLInputElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
-  const appContainerRef = useRef<HTMLDivElement>(null);
   const interactionTimeout = useRef<number | null>(null);
-  
-  // Recording Refs
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const audioChunksRef = useRef<Blob[]>([]);
-  const recordingIntervalRef = useRef<number | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
-  // Abort Controllers for Cancellation
-  const abortControllersRef = useRef<{ [key in 'left' | 'right']: AbortController | null }>({ left: null, right: null });
+  const handleFileUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const rawFile = event.target.files?.[0];
+    if (!rawFile) return;
 
-  useEffect(() => {
-    const handleFullscreenChange = () => {
-      setIsFullscreen(!!document.fullscreenElement);
-    };
-    document.addEventListener('fullscreenchange', handleFullscreenChange);
-    return () => document.removeEventListener('fullscreenchange', handleFullscreenChange);
-  }, []);
+    setIsCompressing(true);
+    setResult(prev => ({ ...prev, error: undefined }));
+    try {
+      const processedFile = await extractCompressedMp3(rawFile);
 
-  const toggleFullscreen = () => {
-    if (!document.fullscreenElement) {
-      appContainerRef.current?.requestFullscreen().catch((err) => {
-        console.error(`Error attempting to enable fullscreen: ${err.message}`);
-      });
-    } else {
-      document.exitFullscreen();
-    }
-  };
+      if (processedFile.size > 95 * 1024 * 1024) {
+        throw new Error("Compressed audio still exceeds 95 MB (Gemini's 100 MB limit). Split the recording into two parts.");
+      }
 
-  const handleFileUpload = (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (file) {
       const reader = new FileReader();
       reader.onload = (e) => {
         const base64 = (e.target?.result as string).split(',')[1];
-        const mimeType = getCorrectMimeType(file.name, file.type);
+        const mimeType = getCorrectMimeType(processedFile.name, processedFile.type);
         setAudioFile({
           base64,
           mimeType,
-          fileName: file.name,
-          previewUrl: URL.createObjectURL(file),
+          fileName: processedFile.name,
+          previewUrl: URL.createObjectURL(processedFile),
         });
         setCurrentTime(0);
+        setIsCompressing(false);
       };
-      reader.readAsDataURL(file);
+      reader.onerror = () => {
+        setResult(prev => ({ ...prev, error: "Could not read the processed audio file in browser memory." }));
+        setIsCompressing(false);
+      };
+      reader.readAsDataURL(processedFile);
+    } catch (err: any) {
+      console.error("Audio extraction error:", err);
+      const isMemoryOrCodecError =
+        err?.name === "EncodingError" ||
+        err?.name === "RangeError" ||
+        String(err?.message || "").toLowerCase().includes("memory");
+
+      const friendly = isMemoryOrCodecError
+        ? `Your browser ran out of memory (or couldn't decode the audio) while processing this ${(rawFile.size / (1024 * 1024)).toFixed(0)} MB file. Close other tabs, or convert the video to .mp3 first and upload the .mp3.`
+        : err.message || "Failed to process media file.";
+
+      setResult(prev => ({ ...prev, error: friendly }));
+      setIsCompressing(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
     }
   };
-
-  const handleUrlLoad = async () => {
-    if (!urlInput.trim()) return;
-    setIsFetchingUrl(true);
+  const handleQuestionsUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    setResult(prev => ({ ...prev, error: undefined }));
     try {
-      const response = await fetch(urlInput);
-      if (!response.ok) throw new Error('Failed to fetch media from URL.');
-      
-      const blob = await response.blob();
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        const base64 = (reader.result as string).split(',')[1];
-        const fileName = urlInput.split('/').pop()?.split('?')[0] || 'remote-media';
-        const mimeType = getCorrectMimeType(fileName, blob.type);
-        setAudioFile({
-          base64,
-          mimeType,
-          fileName,
-          previewUrl: URL.createObjectURL(blob),
-        });
-        setCurrentTime(0);
-        setIsFetchingUrl(false);
-      };
-      reader.readAsDataURL(blob);
-    } catch (error: any) {
-      alert(`Error loading media URL: ${error.message}`);
-      setIsFetchingUrl(false);
-    }
-  };
-
-  const startRecording = async () => {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mediaRecorder = new MediaRecorder(stream);
-      mediaRecorderRef.current = mediaRecorder;
-      audioChunksRef.current = [];
-
-      mediaRecorder.ondataavailable = (event) => {
-        if (event.data.size > 0) audioChunksRef.current.push(event.data);
-      };
-
-      mediaRecorder.onstop = () => {
-        const audioBlob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
-        const reader = new FileReader();
-        reader.onloadend = () => {
-          const base64 = (reader.result as string).split(',')[1];
-          setAudioFile({
-            base64,
-            mimeType: 'audio/webm',
-            fileName: `recording-${new Date().toISOString()}.webm`,
-            previewUrl: URL.createObjectURL(audioBlob),
-          });
-          setCurrentTime(0);
-        };
-        reader.readAsDataURL(audioBlob);
-        stream.getTracks().forEach(track => track.stop());
-      };
-
-      mediaRecorder.start();
-      setIsRecording(true);
-      setRecordingTime(0);
-      recordingIntervalRef.current = window.setInterval(() => {
-        setRecordingTime(prev => prev + 1);
-      }, 1000);
-    } catch (err) {
-      console.error("Error accessing microphone:", err);
-      alert("Could not access microphone.");
-    }
-  };
-
-  const stopRecording = () => {
-    if (mediaRecorderRef.current && isRecording) {
-      mediaRecorderRef.current.stop();
-      setIsRecording(false);
-      if (recordingIntervalRef.current) {
-        clearInterval(recordingIntervalRef.current);
-        recordingIntervalRef.current = null;
+      const arrayBuffer = await file.arrayBuffer();
+      const extracted = await mammoth.extractRawText({ arrayBuffer });
+      const cleanText = extracted.value.trim();
+      if (!cleanText) {
+        setResult(prev => ({ ...prev, error: "The uploaded questions .docx file is empty." }));
+        if (questionsInputRef.current) questionsInputRef.current.value = "";
+        return;
       }
+      setQuestionsText(cleanText);
+      setQuestionsFileName(file.name);
+    } catch (err: any) {
+      setResult(prev => ({
+        ...prev,
+        error: "Could not read the questions file. Make sure it is saved as a valid .docx (not .doc or PDF)."
+      }));
+      if (questionsInputRef.current) questionsInputRef.current.value = "";
+    }
+  };
+
+  const stopTranscription = () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
     }
   };
 
   const handleNewSession = () => {
-    stopTranscription('left');
-    stopTranscription('right');
-    if (isRecording) stopRecording();
-
+    stopTranscription();
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.currentTime = 0;
@@ -235,497 +143,369 @@ const App: React.FC = () => {
     }
 
     setAudioFile(null);
-    setUrlInput("");
-    setLanguageHint("");
+    setQuestionsText("");
+    setQuestionsFileName("");
     setCurrentTime(0);
-    setResults({
-      left: { modelName: 'gemini-2.5-flash', segments: [], loading: false },
-      right: { modelName: 'gemini-3-flash-preview', segments: [], loading: false },
-    });
-    setLastInteractedSide(null);
+    setResult({ modelName, segments: [], loading: false, error: undefined });
+    setIsManualSeek(false);
     if (fileInputRef.current) fileInputRef.current.value = "";
+    if (questionsInputRef.current) questionsInputRef.current.value = "";
   };
 
-  const handleSegmentClick = (startTime: string, side: 'left' | 'right') => {
-    setLastInteractedSide(side);
+  const handleSegmentClick = (startTime: string) => {
+    setIsManualSeek(true);
     if (interactionTimeout.current) window.clearTimeout(interactionTimeout.current);
-    interactionTimeout.current = window.setTimeout(() => setLastInteractedSide(null), 3000);
+    interactionTimeout.current = window.setTimeout(() => setIsManualSeek(false), 3000);
 
     if (audioRef.current) {
-      const seconds = parseTimestamp(startTime);
-      audioRef.current.currentTime = seconds;
+      audioRef.current.currentTime = parseTimestamp(startTime);
       audioRef.current.play().catch(console.error);
     }
+  };
+
+  const handleSegmentEdit = (index: number, newText: string) => {
+    setResult(prev => {
+      const updatedSegments = [...prev.segments];
+      updatedSegments[index] = { ...updatedSegments[index], text: newText };
+      return { ...prev, segments: updatedSegments };
+    });
+  };
+
+  const handleQuestionEdit = (startIndex: number, newQuestion: string) => {
+    setResult(prev => {
+      const updatedSegments = [...prev.segments];
+      const oldQuestion = updatedSegments[startIndex].question;
+
+      for (let i = startIndex; i < updatedSegments.length; i++) {
+        if (updatedSegments[i].question === oldQuestion) {
+          updatedSegments[i] = { ...updatedSegments[i], question: newQuestion };
+        } else {
+          break;
+        }
+      }
+      return { ...prev, segments: updatedSegments };
+    });
   };
 
   const handleTimeUpdate = () => {
     if (audioRef.current) setCurrentTime(audioRef.current.currentTime);
   };
 
-  const activeIndices = useMemo(() => {
+  const activeIndex = useMemo(() => {
     const EPSILON = 0.05;
-    const findActive = (segments: TranscriptionSegment[]) => {
-      if (!segments.length) return -1;
-      const normalized = segments.map((s, idx) => ({
-        idx,
-        start: parseTimestamp(s.startTime),
-        end: parseTimestamp(s.endTime)
-      }));
-      const exactMatches = normalized.filter(m => currentTime >= m.start && currentTime < m.end);
-      if (exactMatches.length > 0) return exactMatches[0].idx;
-      
-      let candidateIdx = -1;
-      for (let i = 0; i < normalized.length; i++) {
-        if (currentTime >= normalized[i].start - EPSILON) candidateIdx = i;
-        else break;
-      }
-      return candidateIdx;
-    };
-    return {
-      left: findActive(results.left.segments),
-      right: findActive(results.right.segments)
-    };
-  }, [currentTime, results.left.segments, results.right.segments]);
+    const segments = result.segments;
+    if (!segments.length) return -1;
+
+    const normalized = segments.map((s, idx) => ({
+      idx,
+      start: parseTimestamp(s.startTime),
+      end: parseTimestamp(s.endTime)
+    }));
+
+    const exactMatches = normalized.filter(m => currentTime >= m.start && currentTime < m.end);
+    if (exactMatches.length > 0) return exactMatches[0].idx;
+
+    let candidateIdx = -1;
+    for (let i = 0; i < normalized.length; i++) {
+      if (currentTime >= normalized[i].start - EPSILON) candidateIdx = i;
+      else break;
+    }
+    return candidateIdx;
+  }, [currentTime, result.segments]);
 
   const startTranscription = async () => {
     if (!audioFile) return;
 
-    // Stop audio playback when transcription starts
     if (audioRef.current) {
       audioRef.current.pause();
     }
 
-    // Reset only the selected sides
-    setResults(prev => {
-      const next = { ...prev };
-      if (modelSelection === 'both' || modelSelection === 'left') {
-        next.left = { ...prev.left, loading: true, segments: [], error: undefined };
+    setResult({ modelName, loading: true, segments: [], error: undefined });
+
+    if (abortControllerRef.current) abortControllerRef.current.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    try {
+      const segments = await transcribeAudio(
+        modelName,
+        audioFile.base64,
+        audioFile.mimeType,
+        controller.signal,
+        'line',
+        languageHint,
+        questionsText
+      );
+      setResult({ modelName, segments, loading: false, error: undefined });
+    } catch (err: any) {
+      if (err.name === 'AbortError') {
+        setResult({ modelName, segments: [], loading: false, error: 'Transcription canceled.' });
+      } else {
+        setResult({ modelName, segments: [], loading: false, error: err.message });
       }
-      if (modelSelection === 'both' || modelSelection === 'right') {
-        next.right = { ...prev.right, loading: true, segments: [], error: undefined };
-      }
-      return next;
-    });
-
-    const runTranscription = async (side: 'left' | 'right') => {
-      if (abortControllersRef.current[side]) abortControllersRef.current[side]?.abort();
-      const controller = new AbortController();
-      abortControllersRef.current[side] = controller;
-      try {
-        const segments = await transcribeAudio(
-          results[side].modelName, 
-          audioFile.base64, 
-          audioFile.mimeType,
-          controller.signal,
-          granularity,
-          languageHint
-        );
-        setResults(prev => ({ ...prev, [side]: { ...prev[side], segments, loading: false } }));
-      } catch (err: any) {
-        if (err.name === 'AbortError') {
-          setResults(prev => ({ ...prev, [side]: { ...prev[side], loading: false, error: 'Canceled' } }));
-        } else {
-          setResults(prev => ({ ...prev, [side]: { ...prev[side], error: err.message, loading: false } }));
-        }
-      } finally {
-        abortControllersRef.current[side] = null;
-      }
-    };
-
-    const promises = [];
-    if (modelSelection === 'both' || modelSelection === 'left') {
-      promises.push(runTranscription('left'));
-    }
-    if (modelSelection === 'both' || modelSelection === 'right') {
-      promises.push(runTranscription('right'));
-    }
-
-    await Promise.all(promises);
-  };
-
-  const stopTranscription = (side: 'left' | 'right') => {
-    const controller = abortControllersRef.current[side];
-    if (controller) {
-      controller.abort();
-      abortControllersRef.current[side] = null;
+    } finally {
+      abortControllerRef.current = null;
     }
   };
 
-  const handleTranslate = async () => {
-    setResults(prev => ({
-      left: { ...prev.left, translating: true },
-      right: { ...prev.right, translating: true }
-    }));
-    const runTranslate = async (side: 'left' | 'right') => {
-      // FIX: If no segments to translate, stop loading immediately
-      if (results[side].segments.length === 0) {
-        setResults(prev => ({ ...prev, [side]: { ...prev[side], translating: false } }));
-        return;
-      }
-      try {
-        const translated = await translateSegments(results[side].segments, targetLang);
-        setResults(prev => ({ ...prev, [side]: { ...prev[side], segments: translated, translating: false } }));
-      } catch (err: any) {
-        alert(`Translation failed: ${err.message}`);
-        setResults(prev => ({ ...prev, [side]: { ...prev[side], translating: false } }));
-      }
-    };
-    await Promise.all(['left', 'right'].map((s: any) => runTranslate(s as 'left' | 'right')));
+  const handleExportDocx = async () => {
+    if (result.segments.length === 0) return;
+    const baseFileName = audioFile?.fileName.split('.').slice(0, -1).join('.') || 'fqmt_interview';
+    const filename = `${baseFileName}_transcript.docx`;
+    await Exporters.exportAsDOCX(result.segments, filename);
   };
 
-  const handleDownload = (side: 'left' | 'right', format: string, type: 'original' | 'translated') => {
-    const segments = results[side].segments;
-    if (segments.length === 0) return;
-    const baseFileName = audioFile?.fileName.split('.').slice(0, -1).join('.') || 'audio';
-    const filename = `${baseFileName}_${results[side].modelName}${type === 'translated' ? '_translated' : ''}.${format.toLowerCase()}`;
-    const totalDuration = audioRef.current?.duration;
-
-    let content = "";
-    switch (format) {
-      case 'TXT': content = Exporters.exportAsTXT(segments, type); break;
-      case 'JSON': content = Exporters.exportAsJSON(segments, type); break;
-      case 'SRT': content = Exporters.exportAsSRT(segments, type); break;
-      case 'VTT': content = Exporters.exportAsVTT(segments, type); break;
-      case 'LRC': content = Exporters.exportAsLRC(segments, type, totalDuration); break;
-      case 'TTML': content = Exporters.exportAsTTML(segments, type); break;
-    }
-    Exporters.downloadFile(content, filename);
-  };
-
-  const isTranscribing = results.left.loading || results.right.loading;
-  const isTranslating = results.left.translating || results.right.translating;
-  const hasResults = results.left.segments.length > 0 || results.right.segments.length > 0;
-  const canClear = audioFile !== null || urlInput !== "" || hasResults;
+  const hasSegments = result.segments.length > 0;
+  const canReset = audioFile !== null || questionsFileName !== "" || hasSegments;
 
   return (
-    <div ref={appContainerRef} className="h-screen flex flex-col bg-slate-100 overflow-hidden font-sans">
-      <header className="bg-white border-b border-slate-200 px-4 md:px-6 py-3 md:py-4 flex-shrink-0 z-30 shadow-sm overflow-y-auto max-h-[40vh] md:max-h-none">
-        <div className="max-w-full mx-auto flex flex-col gap-3 md:gap-4">
-          
-          {/* Header Top Row: Title & App Actions */}
-          <div className="flex items-center justify-between">
-            <h1 className="text-xl md:text-2xl font-bold text-slate-900 flex items-center gap-2">
-              <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className="text-blue-600 md:w-7 md:h-7"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" /><path d="M19 10v2a7 7 0 0 1-14 0v-2" /><line x1="12" x2="12" y1="19" y2="22" /></svg>
-              <span className="truncate">Gemini Transcription</span>
-            </h1>
-            
-            <div className="flex items-center gap-2">
-              {canClear && (
-                <button 
-                  type="button"
-                  onClick={handleNewSession}
-                  title="New Session"
-                  className="p-2 md:px-4 md:py-2 text-slate-600 hover:text-red-600 hover:bg-red-50 rounded-xl border border-slate-200 bg-white shadow-sm transition-all flex items-center gap-2"
-                >
-                  <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
-                  <span className="hidden md:inline text-xs font-semibold">New Session</span>
-                </button>
-              )}
-              <button type="button" onClick={toggleFullscreen} title="Toggle Fullscreen" className="p-2 text-slate-600 hover:bg-slate-100 rounded-xl border border-slate-200 shadow-sm bg-white">
-                <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3" /></svg>
-              </button>
-            </div>
-          </div>
+    <div className="h-screen flex flex-col bg-[#FAF9F6] text-stone-950 font-sans overflow-hidden">
+      {/* Minimal Top Bar */}
+      <header className="bg-white border-b border-stone-200 px-6 md:px-10 py-4 flex-shrink-0 z-30">
+        <div className="max-w-5xl mx-auto flex items-center justify-between gap-4">
+          <h1 className="font-bold tracking-tight text-lg md:text-xl text-stone-950">
+            FQMT Transcriber
+          </h1>
 
-          {/* Controls Row: Flattened for optimal wrapping */}
-          <div className="flex flex-wrap items-center gap-2 md:gap-3">
-            
-            {/* URL Input */}
-            <div className="flex items-center bg-slate-100 rounded-xl border border-slate-200 p-1 flex-grow md:flex-grow-0 min-w-[150px] w-full md:w-auto">
-              <input 
-                type="text" 
-                value={urlInput}
-                onChange={(e) => setUrlInput(e.target.value)}
-                placeholder="Paste Link (Audio/Video...)"
-                disabled={isRecording}
-                className="bg-transparent text-xs md:text-sm px-2 md:px-3 py-1 outline-none flex-1 w-full text-slate-700 disabled:opacity-50"
-              />
-              <button 
+          <div className="flex items-center gap-3">
+            {hasSegments && (
+              <button
                 type="button"
-                onClick={handleUrlLoad}
-                disabled={isFetchingUrl || !urlInput || isRecording}
-                className={`px-2 md:px-3 py-1 text-[10px] md:text-xs font-bold rounded-lg transition-all whitespace-nowrap ${isFetchingUrl || isRecording ? 'bg-slate-200 text-slate-400' : 'bg-white text-blue-600 shadow-sm hover:bg-slate-50 border border-slate-200'}`}
+                onClick={handleExportDocx}
+                className="px-4 py-2 text-xs md:text-sm font-semibold text-white bg-stone-900 hover:bg-stone-800 rounded-lg shadow-sm transition-all cursor-pointer"
               >
-                {isFetchingUrl ? '...' : 'Load'}
+                Export .DOCX
               </button>
-            </div>
-
-            {/* File Upload */}
-            <input 
-              type="file" 
-              accept="audio/*,video/*,.mp3,.wav,.aac,.ogg,.flac,.m4a,.aiff,.webm,.mp4,.mov,.avi,.mkv" 
-              className="hidden" 
-              ref={fileInputRef} 
-              onChange={handleFileUpload} 
-            />
-            <button 
-              type="button"
-              onClick={() => fileInputRef.current?.click()} 
-              disabled={isRecording}
-              className={`px-3 md:px-4 py-2 text-xs md:text-sm font-semibold text-slate-700 bg-white border border-slate-300 rounded-xl hover:bg-slate-50 shadow-sm transition-all whitespace-nowrap ${isRecording ? 'opacity-50 cursor-not-allowed' : ''}`}
-            >
-              {audioFile ? 'Change File' : 'Upload Audio/Video'}
-            </button>
-            
-            {/* Record */}
-            <button 
-              type="button"
-              onClick={isRecording ? stopRecording : startRecording}
-              disabled={isTranscribing}
-              className={`px-3 md:px-4 py-2 text-xs md:text-sm font-semibold rounded-xl shadow-sm transition-all flex items-center gap-2 whitespace-nowrap border ${
-                isRecording 
-                  ? 'bg-red-50 text-red-600 border-red-200 hover:bg-red-100' 
-                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-              } ${isTranscribing ? 'opacity-50 cursor-not-allowed' : ''}`}
-            >
-              <span className={`w-2 h-2 rounded-full ${isRecording ? 'bg-red-600 animate-pulse' : 'bg-slate-400'}`}></span>
-              {isRecording ? `Stop (${recordingTime}s)` : 'Record'}
-            </button>
-
-            {/* Granularity Switch */}
-            <div className="flex items-center bg-white rounded-xl border border-slate-300 overflow-hidden shadow-sm">
-              <button 
-                type="button"
-                onClick={() => setGranularity('line')}
-                className={`px-3 py-2 text-xs font-semibold transition-colors ${granularity === 'line' ? 'bg-slate-100 text-slate-900' : 'text-slate-500 hover:bg-slate-50'}`}
-                disabled={isTranscribing}
-              >
-                Line
-              </button>
-              <div className="w-px h-full bg-slate-200"></div>
-              <button 
-                type="button"
-                onClick={() => setGranularity('word')}
-                className={`px-3 py-2 text-xs font-semibold transition-colors ${granularity === 'word' ? 'bg-slate-100 text-slate-900' : 'text-slate-500 hover:bg-slate-50'}`}
-                disabled={isTranscribing}
-              >
-                Word
-              </button>
-            </div>
-
-            {/* Language Hint Input */}
-            <div className="flex items-center bg-white rounded-xl border border-slate-300 px-2 py-1 shadow-sm w-full md:w-auto">
-                <input 
-                  type="text" 
-                  value={languageHint}
-                  onChange={(e) => setLanguageHint(e.target.value)}
-                  placeholder="Mixed Lang Hint (e.g. Jpn/Eng)"
-                  disabled={isTranscribing}
-                  className="bg-transparent text-xs md:text-sm px-1 py-1 outline-none w-full md:w-48 text-slate-700 disabled:opacity-50"
-                  title="Provide a hint for mixed languages (e.g., 'Japanese mixed with English')"
-                />
-            </div>
-
-            <div className="w-px h-6 bg-slate-300 mx-1 hidden lg:block"></div>
-
-            {/* Model Selection */}
-            <select
-              value={modelSelection}
-              onChange={(e) => setModelSelection(e.target.value as ModelSelection)}
-              disabled={isTranscribing || isRecording}
-              className="text-xs md:text-sm font-medium border-slate-300 rounded-xl py-2 px-2 bg-white shadow-sm text-slate-900 focus:ring-2 focus:ring-blue-500 outline-none border hover:bg-slate-50 cursor-pointer disabled:opacity-50"
-            >
-              <option value="both">Both Models</option>
-              <option value="left">Gemini 2.5 Only</option>
-              <option value="right">Gemini 3 Only</option>
-            </select>
-
-            {/* Transcribe Button */}
-            <button
-              type="button"
-              disabled={!audioFile || isTranscribing || isRecording}
-              onClick={startTranscription}
-              className={`px-4 md:px-6 py-2 text-xs md:text-sm font-bold text-white rounded-xl shadow-lg transition-all whitespace-nowrap flex items-center justify-center gap-2 min-w-[120px] ${
-                !audioFile || isTranscribing || isRecording 
-                ? 'bg-slate-300 cursor-not-allowed' 
-                : 'bg-blue-600 hover:bg-blue-700 hover:shadow-xl active:scale-95'
-              }`}
-            >
-              {isTranscribing ? (
-                <>
-                  <svg className="animate-spin h-4 w-4 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-                    <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-                    <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-                  </svg>
-                  <span>Working...</span>
-                </>
-              ) : (
-                'Transcribe'
-              )}
-            </button>
-
-            {/* Translate Controls - Rendered inline to allow wrapping with other buttons */}
-            {hasResults && (
-              <>
-                <div className="w-px h-6 bg-slate-300 mx-1 hidden lg:block"></div>
-                <select
-                  value={targetLang}
-                  onChange={(e) => setTargetLang(e.target.value)}
-                  disabled={isRecording}
-                  className="text-xs md:text-sm font-medium border-slate-300 rounded-xl py-2 px-2 md:px-3 bg-white shadow-sm text-slate-900 focus:ring-2 focus:ring-blue-500 outline-none disabled:opacity-50 border"
-                >
-                  {LANGUAGES.map(l => <option key={l} value={l}>{l}</option>)}
-                </select>
-                <button
-                  type="button"
-                  disabled={isTranslating || isRecording}
-                  onClick={handleTranslate}
-                  className={`px-3 md:px-5 py-2 text-xs md:text-sm font-bold text-white rounded-xl shadow-lg transition-all whitespace-nowrap flex items-center justify-center gap-2 min-w-[100px] ${
-                    isTranslating || isRecording 
-                    ? 'bg-indigo-400 cursor-not-allowed opacity-90' 
-                    : 'bg-indigo-600 hover:bg-indigo-700 hover:shadow-xl active:scale-95'
-                  }`}
-                >
-                  {isTranslating ? (
-                    <>
-                      <svg className="animate-spin h-3 w-3 md:h-4 md:w-4 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-                        <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-                        <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-                      </svg>
-                      <span>Translating</span>
-                    </>
-                  ) : (
-                    'Translate'
-                  )}
-                </button>
-              </>
             )}
 
+            {canReset && (
+              <button
+                type="button"
+                onClick={handleNewSession}
+                className="px-3.5 py-2 text-xs md:text-sm font-medium text-stone-600 hover:text-red-600 hover:bg-red-50 rounded-lg border border-stone-200 transition-colors cursor-pointer"
+              >
+                New
+              </button>
+            )}
           </div>
-
-          {/* Audio/Video Player Row */}
-          {audioFile && (
-            <div className="pt-2 border-t border-slate-100 flex flex-col md:flex-row md:items-center gap-2 md:gap-4 w-full">
-              <span className="text-[10px] md:text-xs font-bold text-slate-500 truncate max-w-full md:max-w-xs bg-slate-50 px-2 py-1 rounded">
-                Media: {audioFile.fileName}
-              </span>
-              <audio
-                ref={audioRef}
-                src={audioFile.previewUrl}
-                onTimeUpdate={handleTimeUpdate}
-                controls
-                className="h-9 w-full md:flex-1"
-              />
-            </div>
-          )}
         </div>
       </header>
 
-      <div className="flex-1 overflow-hidden px-1 py-1 md:px-2 md:py-2 flex flex-col">
-        <main className="flex-1 w-full max-w-full mx-auto bg-white rounded-xl shadow-2xl border border-slate-200 overflow-hidden grid grid-cols-1 md:grid-cols-2 gap-px relative">
-          {(['left', 'right'] as const).map((side) => {
-            const activeIdx = activeIndices[side];
-            const isLoading = results[side].loading;
-            const isTranslatingLocal = results[side].translating;
-            const hasTranslated = results[side].segments.some(s => s.translatedText);
-            const error = results[side].error;
-
-            return (
-              <div key={side} className="flex flex-col h-full min-h-0 bg-white">
-                <div className={`px-4 py-2 border-b border-slate-200 flex-shrink-0 z-10 ${side === 'left' ? 'bg-slate-50/50' : 'bg-indigo-50/30'}`}>
-                  <div className="flex items-center justify-between mb-1">
-                    <h2 className="text-[10px] md:text-xs font-black text-slate-800 uppercase tracking-widest flex items-center gap-2">
-                      <span className={`w-2 h-2 rounded-full ${side === 'left' ? 'bg-blue-500' : 'bg-indigo-500'}`}></span>
-                      {results[side].modelName}
-                    </h2>
-                    {results[side].segments.length > 0 && (
-                      <div className="flex items-center gap-2">
-                        {isTranslatingLocal && <span className="animate-spin h-3 w-3 border-2 border-indigo-600 border-t-transparent rounded-full"></span>}
-                        <span className="text-[9px] bg-green-100 text-green-700 px-2 py-0.5 rounded-full font-black">
-                          {results[side].segments.length}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-                  {results[side].segments.length > 0 && (
-                    <div className="flex flex-col gap-1.5 overflow-hidden">
-                      <div className="flex items-center gap-2 overflow-x-auto pb-0.5 no-scrollbar">
-                        <span className="text-[8px] font-bold text-slate-400 uppercase min-w-[32px]">Orig:</span>
-                        {['TXT', 'SRT', 'VTT', 'LRC', 'TTML', 'JSON'].map(format => (
-                          <button 
-                            key={format} 
-                            type="button"
-                            onClick={() => handleDownload(side, format, 'original')} 
-                            className="px-2 py-0.5 text-[9px] font-black border border-slate-200 rounded bg-white hover:bg-slate-50 text-slate-600 shadow-sm transition-all whitespace-nowrap"
-                          >
-                            {format}
-                          </button>
-                        ))}
-                      </div>
-                      {hasTranslated && (
-                        <div className="flex items-center gap-2 overflow-x-auto pb-0.5 no-scrollbar">
-                          <span className="text-[8px] font-bold text-indigo-400 uppercase min-w-[32px]">Tran:</span>
-                          {['TXT', 'SRT', 'VTT', 'LRC', 'TTML', 'JSON'].map(format => (
-                            <button 
-                              key={format} 
-                              type="button"
-                              onClick={() => handleDownload(side, format, 'translated')} 
-                              className="px-2 py-0.5 text-[9px] font-black border border-indigo-100 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-600 shadow-sm transition-all whitespace-nowrap"
-                            >
-                              {format}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                <div className="flex-1 overflow-y-auto overflow-x-hidden relative bg-white scrolling-touch p-0 min-h-0">
-                  {isLoading ? (
-                    <div className="h-full flex flex-col items-center justify-center p-8">
-                      <div className={`animate-spin rounded-full h-12 w-12 border-4 ${
-                          side === 'left' ? 'border-blue-100 border-t-blue-500' : 'border-indigo-100 border-t-indigo-500'
-                      }`}></div>
-                      <button 
-                        type="button"
-                        onClick={() => stopTranscription(side)}
-                        className="mt-6 px-4 py-1.5 bg-white border border-red-100 text-red-500 text-[10px] font-bold rounded-full hover:bg-red-50 transition-colors uppercase tracking-wide"
-                      >
-                        Stop Generation
-                      </button>
-                    </div>
-                  ) : results[side].segments.length > 0 ? (
-                    <div className="space-y-0.5">
-                      {results[side].segments.map((s, idx) => (
-                        <SegmentItem
-                          key={`${side}-${idx}-${s.startTime}`}
-                          segment={s}
-                          isActive={activeIdx === idx}
-                          isManualSeek={lastInteractedSide === side}
-                          onSelect={(ts) => handleSegmentClick(ts, side)}
-                          targetLanguage={targetLang}
-                        />
-                      ))}
-                    </div>
-                  ) : error ? (
-                    <div className="h-full flex flex-col items-center justify-center p-8 text-center text-slate-400">
-                      <div className="bg-red-50 p-3 rounded-full mb-3">
-                         <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-red-500"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
-                      </div>
-                      <p className="text-xs font-bold text-red-600">{error}</p>
-                    </div>
-                  ) : (
-                    <div className="h-full flex flex-col items-center justify-center p-8 text-center opacity-25">
-                      <svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round"><path d="M2 10v3"/><path d="M6 6v11"/><path d="M10 3v18"/><path d="M14 8v7"/><path d="M18 5v13"/><path d="M22 10v3"/></svg>
-                      <p className="mt-4 text-[10px] md:text-xs font-black uppercase tracking-widest">Awaiting Media</p>
-                    </div>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </main>
-      </div>
-
-      <footer className="bg-white border-t border-slate-200 p-2 text-[10px] font-bold text-slate-400 flex-shrink-0">
-        <div className="max-w-[98%] mx-auto flex justify-between items-center px-4">
-          <div className="flex items-center gap-4">
-            <span className="hidden md:inline bg-slate-100 text-slate-600 px-2 py-0.5 rounded uppercase">Dual Engine Comparative Analysis</span>
+      {/* Sticky Audio Bar */}
+      {audioFile && (
+        <div className="bg-white border-b border-stone-200 px-6 md:px-10 py-3 flex-shrink-0 z-20">
+          <div className="max-w-5xl mx-auto flex flex-col sm:flex-row sm:items-center gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-2 h-2 rounded-full bg-emerald-500 flex-shrink-0"></span>
+              <span className="text-xs md:text-sm font-medium text-stone-700 truncate max-w-[260px]">
+                {audioFile.fileName}
+              </span>
+            </div>
+            <audio
+              ref={audioRef}
+              src={audioFile.previewUrl}
+              onTimeUpdate={handleTimeUpdate}
+              controls
+              className="h-9 w-full sm:flex-1"
+            />
           </div>
-          <div className="font-mono text-[9px] text-slate-500">PLAYHEAD: {currentTime.toFixed(3)}s</div>
         </div>
-      </footer>
+      )}
+
+      {/* Main Workspace */}
+      <main className="flex-1 overflow-y-auto px-4 md:px-10 py-8">
+        <div className="max-w-5xl mx-auto">
+
+          {/* State 1: Upload & Setup Card */}
+          {!hasSegments && !result.loading && (
+            <div className="max-w-3xl mx-auto bg-white border border-stone-200 rounded-2xl p-8 md:p-10 shadow-sm mt-4">
+              <h2 className="text-2xl font-bold text-stone-950 mb-1.5">
+                New Interview Transcript
+              </h2>
+              <p className="text-sm md:text-base text-stone-500 mb-7">
+                Upload your recording and optional question sheet to generate an editable transcript.
+              </p>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-5 mb-7">
+                <input
+                  type="file"
+                  accept="audio/*,video/*,.mp3,.wav,.aac,.ogg,.flac,.m4a,.aiff,.webm,.mp4,.mov,.avi,.mkv"
+                  className="hidden"
+                  ref={fileInputRef}
+                  onChange={handleFileUpload}
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={isCompressing}
+                  className={`flex flex-col items-start justify-between p-5 rounded-xl border text-left transition-all ${
+                    audioFile
+                      ? 'border-stone-900 bg-stone-50'
+                      : 'border-dashed border-stone-300 hover:border-stone-400 hover:bg-stone-50/50'
+                  }`}
+                >
+                  <span className="text-xs font-semibold uppercase tracking-wider text-stone-400 mb-2">
+                    1. Recording (Required)
+                  </span>
+                  <span className="text-base font-semibold text-stone-950 line-clamp-1">
+                    {isCompressing
+                      ? 'Compressing audio...'
+                      : audioFile
+                      ? audioFile.fileName
+                      : 'Choose .mp3 or .mp4'}
+                  </span>
+                  <span className="text-xs text-stone-500 mt-1.5">
+                    {isCompressing ? 'Extracting speech track' : audioFile ? 'Click to replace' : 'MP4 videos auto-compress'}
+                  </span>
+                </button>
+
+                <input
+                  type="file"
+                  accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                  className="hidden"
+                  ref={questionsInputRef}
+                  onChange={handleQuestionsUpload}
+                />
+                <button
+                  type="button"
+                  onClick={() => questionsInputRef.current?.click()}
+                  className={`flex flex-col items-start justify-between p-5 rounded-xl border text-left transition-all ${
+                    questionsFileName
+                      ? 'border-stone-900 bg-stone-50'
+                      : 'border-dashed border-stone-300 hover:border-stone-400 hover:bg-stone-50/50'
+                  }`}
+                >
+                  <span className="text-xs font-semibold uppercase tracking-wider text-stone-400 mb-2">
+                    2. Questions Sheet (Optional)
+                  </span>
+                  <span className="text-base font-semibold text-stone-950 line-clamp-1">
+                    {questionsFileName || 'Choose questions.docx'}
+                  </span>
+                  <span className="text-xs text-stone-500 mt-1.5">
+                    {questionsFileName ? 'Questions loaded' : 'Groups answers under your questions'}
+                  </span>
+                </button>
+              </div>
+
+              {/* Collapsible Options */}
+              <div className="mb-7">
+                <button
+                  type="button"
+                  onClick={() => setShowSettings(!showSettings)}
+                  className="text-xs md:text-sm font-medium text-stone-500 hover:text-stone-900 flex items-center gap-1"
+                >
+                  <span>{showSettings ? '▾ Hide options' : '▸ Language & model options'}</span>
+                </button>
+
+                {showSettings && (
+                  <div className="mt-3 pt-4 border-t border-stone-100 grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <label className="block text-xs font-medium text-stone-500 mb-1.5">
+                        Language Context
+                      </label>
+                      <input
+                        type="text"
+                        value={languageHint}
+                        onChange={(e) => setLanguageHint(e.target.value)}
+                        className="w-full text-sm border border-stone-200 rounded-lg px-3 py-2 text-stone-900 outline-none focus:border-stone-400"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-stone-500 mb-1.5">
+                        Model
+                      </label>
+                      <select
+                        value={modelName}
+                        onChange={(e) => setModelName(e.target.value)}
+                        className="w-full text-sm border border-stone-200 rounded-lg px-3 py-2 text-stone-900 bg-white outline-none focus:border-stone-400"
+                      >
+                        <option value="gemini-3-flash-preview">Gemini 3 Flash (Fast & Accurate)</option>
+                        <option value="gemini-2.5-flash">Gemini 2.5 Flash</option>
+                      </select>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {result.error && (
+                <div className="mb-5 p-4 rounded-xl bg-red-50 border border-red-200 flex items-start justify-between gap-3">
+                  <p className="text-sm text-red-800 font-medium leading-relaxed">
+                    {result.error}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setResult(prev => ({ ...prev, error: undefined }))}
+                    className="text-xs font-semibold text-red-600 hover:text-red-900 flex-shrink-0"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
+
+              <button
+                type="button"
+                disabled={!audioFile || isCompressing}
+                onClick={startTranscription}
+                className={`w-full py-3.5 text-sm md:text-base font-semibold rounded-xl transition-all ${
+                  !audioFile || isCompressing
+                    ? 'bg-stone-200 text-stone-400 cursor-not-allowed'
+                    : 'bg-stone-900 text-white hover:bg-stone-800 shadow-sm active:scale-[0.99] cursor-pointer'
+                }`}
+              >
+                Transcribe Interview
+              </button>
+            </div>
+          )}
+
+          {/* State 2: Loading Indicator */}
+          {result.loading && (
+            <div className="max-w-3xl mx-auto bg-white border border-stone-200 rounded-2xl p-14 text-center shadow-sm mt-4">
+              <div className="w-9 h-9 border-2 border-stone-200 border-t-stone-900 rounded-full animate-spin mx-auto mb-4"></div>
+              <p className="text-base font-semibold text-stone-950">Transcribing interview...</p>
+              <p className="text-sm text-stone-500 mt-1 mb-6">
+                Mapping speakers and grouping responses by question.
+              </p>
+              <button
+                type="button"
+                onClick={stopTranscription}
+                className="px-4 py-2 text-xs md:text-sm font-medium text-stone-600 hover:text-red-600 border border-stone-200 rounded-lg transition-colors"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+
+          {/* State 3: Wide Editorial Document Sheet */}
+          {hasSegments && !result.loading && (
+            <div className="bg-white border border-stone-200 rounded-2xl px-8 md:px-14 py-10 shadow-sm">
+              <div className="flex items-center justify-between pb-4 mb-4 border-b border-stone-100">
+                <span className="text-xs md:text-sm text-stone-400">
+                  Click any timestamp to jump audio · Click any text or question to edit
+                </span>
+                <span className="text-xs md:text-sm font-mono text-stone-400">
+                  {result.segments.length} blocks
+                </span>
+              </div>
+
+              <div className="space-y-1.5">
+                {result.segments.map((s, idx) => (
+                  <SegmentItem
+                    key={`${idx}-${s.startTime}`}
+                    segment={s}
+                    showQuestionHeader={idx === 0 || s.question !== result.segments[idx - 1].question}
+                    isActive={activeIndex === idx}
+                    isManualSeek={isManualSeek}
+                    onSelect={handleSegmentClick}
+                    onEdit={(newText) => handleSegmentEdit(idx, newText)}
+                    onEditQuestion={(newQ) => handleQuestionEdit(idx, newQ)}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
+
+        </div>
+      </main>
     </div>
   );
 };
