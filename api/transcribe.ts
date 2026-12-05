@@ -1,0 +1,186 @@
+import { GoogleGenAI, Type } from "@google/genai";
+
+export const config = {
+  runtime: "edge",
+};
+
+const SEGMENT_PROPERTIES_CORE = {
+  startTime: {
+    type: Type.STRING,
+    description: "Absolute timestamp in MM:SS.mmm format (e.g. '01:05.300').",
+  },
+  endTime: {
+    type: Type.STRING,
+    description: "Absolute timestamp in MM:SS.mmm format.",
+  },
+  speaker: {
+    type: Type.STRING,
+    description: "Use strictly 'Interviewer' for anyone asking questions/hosting, and 'Interviewee' for the guest answering.",
+  },
+  question: {
+    type: Type.STRING,
+    description: "The exact interview question from the provided question list that this segment is asking or answering. Use 'General / Intro' if before the first question.",
+  },
+  text: {
+    type: Type.STRING,
+    description: "Transcribed text. Exact words spoken. Clean up distracting stutters slightly while keeping authentic tone.",
+  },
+};
+
+const LINE_MODE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    segments: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: SEGMENT_PROPERTIES_CORE,
+        required: ["startTime", "endTime", "speaker", "question", "text"],
+      },
+    },
+  },
+  required: ["segments"],
+};
+
+function tryRepairJson(jsonString: string): any {
+  const trimmed = jsonString.trim();
+
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed.segments && Array.isArray(parsed.segments)) return parsed;
+    if (Array.isArray(parsed)) return { segments: parsed };
+  } catch (e) { /* continue */ }
+
+  const lastObjectEnd = trimmed.lastIndexOf("}");
+  if (lastObjectEnd !== -1) {
+    try {
+      const repaired = trimmed.substring(0, lastObjectEnd + 1) + "]}";
+      const parsed = JSON.parse(repaired);
+      if (parsed.segments) return parsed;
+    } catch (e) { /* continue */ }
+  }
+
+  throw new Error("Response structure invalid and could not be repaired.");
+}
+
+export default async function handler(req: Request) {
+  if (req.method !== "POST") {
+    return new Response(JSON.stringify({ error: "Method not allowed" }), {
+      status: 405,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    return new Response(
+      JSON.stringify({ error: "API_KEY missing on server" }),
+      { status: 500, headers: { "Content-Type": "application/json" } }
+    );
+  }
+
+  try {
+    const {
+      modelName = "gemini-3-flash-preview",
+      fileUri,
+      mimeType,
+      languageHint = "",
+      questionsText = "",
+    } = await req.json();
+
+    if (!fileUri) {
+      return new Response(
+        JSON.stringify({ error: "Missing uploaded audio file URI." }),
+        { status: 400, headers: { "Content-Type": "application/json" } }
+      );
+    }
+
+    const ai = new GoogleGenAI({ apiKey });
+    const isGemini3 = String(modelName).includes("gemini-3");
+
+    const questionsSection = questionsText.trim()
+      ? `
+    INTERVIEW QUESTIONS LIST (FROM UPLOADED DOCX):
+    ---------------------------------------------------
+    ${questionsText}
+    ---------------------------------------------------
+    QUESTION MAPPING RULES:
+1. Map every spoken turn/segment to the exact question from the list above that is being asked or answered.
+2. Keep the exact wording of the question from the list in the "question" field so segments group cleanly.
+3. If the audio has intro chatter before Question 1, set "question" to "General / Intro".
+      `
+      : `
+    QUESTION MAPPING RULES:
+    No question document was uploaded. Infer the question or topic being discussed for each section and put it in the "question" field.
+      `;
+
+    const hints = languageHint
+      ? `LANGUAGE CONTEXT: The speakers use ${languageHint}. Transcribe English in standard English script and preserve natural Indian English / Tamil terms cleanly.`
+      : "";
+
+    const systemInstruction = `
+    You are an expert interview transcriber for a college festival magazine (Festember Zine).
+    TASK: Transcribe the interview recording into timestamped JSON segments grouped by interview question.
+
+    TIMING & SEGMENTATION RULES:
+1. FORMAT: Timestamps strictly in MM:SS.mmm format (e.g., 02:14.500), strictly chronological.
+2. TURN-BASED PARAGRAPHS: Group each speaker's continuous response into natural, readable paragraph segments (roughly 15–35 seconds or 2–4 sentences per segment) so reviewers can easily seek and edit specific parts.
+3. SPEAKER DIARIZATION: Use strictly "Interviewer" for anyone asking questions/hosting, and "Interviewee" for the guest answering.
+4. COMPLETENESS: Transcribe 100% of the conversation exhaustively without summarizing or skipping sections.
+
+    ${questionsSection}
+    ${hints}
+    `;
+
+    const requestConfig: any = {
+      responseMimeType: "application/json",
+      responseSchema: LINE_MODE_SCHEMA,
+      temperature: 0.1,
+      systemInstruction,
+    };
+
+    if (isGemini3) {
+      requestConfig.thinkingConfig = { thinkingBudget: 2048 };
+    }
+
+    const response: any = await ai.models.generateContent({
+      model: modelName,
+      contents: [
+        {
+          parts: [
+            { fileData: { fileUri, mimeType: mimeType || "audio/mp3" } },
+            { text: "Transcribe this interview and map all responses under the provided questions." },
+          ],
+        },
+      ],
+      config: requestConfig,
+    });
+
+    let text = (response.text || "").trim();
+    if (text.startsWith("```json")) {
+      text = text.replace(/^```json\s*/, "").replace(/\s*```$/, "");
+    } else if (text.startsWith("```")) {
+      text = text.replace(/^```\s*/, "").replace(/\s*```$/, "");
+    }
+
+    if (!text) throw new Error("Empty response from Gemini");
+
+    const parsed = tryRepairJson(text);
+    const rawSegments = parsed.segments || [];
+
+    if (rawSegments.length === 0) {
+      throw new Error("Empty response from Gemini");
+    }
+
+    return new Response(
+      JSON.stringify({ segments: rawSegments }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  } catch (error: any) {
+    const status = error?.status || 500;
+    return new Response(
+      JSON.stringify({ error: String(error?.message || error || "Server error") }),
+      { status, headers: { "Content-Type": "application/json" } }
+    );
+  }
+}
