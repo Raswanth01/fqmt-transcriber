@@ -111,7 +111,7 @@ export async function transcribeAudio(
   try {
     const audioBlob = base64ToBlob(audioBase64, mimeType);
 
-    // 1. Start resumable upload session
+    // 1. Start resumable upload session on Vercel (API key stays 100% hidden on server)
     const initRes = await fetch("/api/upload", {
       method: "POST",
       signal,
@@ -126,45 +126,25 @@ export async function transcribeAudio(
       throw new Error(initData.error || "Could not start audio upload.");
     }
 
-    // 2. Upload audio in 2 MB chunks (exact multiple of 256 KB & under Vercel's 4.5 MB limit)
-    const CHUNK_SIZE = 2 * 1024 * 1024;
-    let offset = 0;
-    let fileUri = "";
+    // 2. Upload full MP3 directly from browser to Google's one-time uploadUrl
+    // (Bypasses Vercel's 4MB limit AND Google's 8MB chunk granularity rule; no API key in URL)
+    const uploadRes = await fetch(initData.uploadUrl, {
+      method: "POST",
+      signal,
+      headers: {
+        "X-Goog-Upload-Offset": "0",
+        "X-Goog-Upload-Command": "upload, finalize",
+      },
+      body: audioBlob,
+    });
 
-    while (offset < audioBlob.size) {
-      const end = Math.min(offset + CHUNK_SIZE, audioBlob.size);
-      const isLast = end >= audioBlob.size;
-      const chunk = audioBlob.slice(offset, end);
-
-      const chunkRes = await fetch("/api/upload", {
-        method: "POST",
-        signal,
-        headers: {
-          "Content-Type": "application/octet-stream",
-          "x-upload-action": "chunk",
-          "x-upload-url": initData.uploadUrl,
-          "x-upload-offset": String(offset),
-          "x-upload-command": isLast ? "upload, finalize" : "upload",
-        },
-        body: chunk,
-      });
-
-      const chunkData = await parseJsonSafe(chunkRes);
-      if (!chunkRes.ok) {
-        throw new Error(chunkData.error || `Audio upload failed (${chunkRes.status}).`);
-      }
-
-      if (isLast) {
-        fileUri = chunkData.fileUri;
-      }
-      offset = end;
+    const uploadData = await parseJsonSafe(uploadRes);
+    const fileUri = uploadData?.file?.uri;
+    if (!uploadRes.ok || !fileUri) {
+      throw new Error(uploadData?.error?.message || `Audio upload failed (${uploadRes.status}).`);
     }
 
-    if (!fileUri) {
-      throw new Error("Audio upload finished, but no file reference was returned.");
-    }
-
-    // 3. Transcribe via Edge function
+    // 3. Transcribe via Vercel Edge function
     const transcribeRes = await fetch("/api/transcribe", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
