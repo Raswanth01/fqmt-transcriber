@@ -90,6 +90,15 @@ function base64ToBlob(base64: string, mimeType: string): Blob {
   return new Blob(byteArrays, { type: mimeType });
 }
 
+async function parseJsonSafe(res: Response): Promise<any> {
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`Server returned (${res.status}): ${text.slice(0, 140)}`);
+  }
+}
+
 export async function transcribeAudio(
   modelName: string,
   audioBase64: string,
@@ -102,37 +111,74 @@ export async function transcribeAudio(
   try {
     const audioBlob = base64ToBlob(audioBase64, mimeType);
 
-    // 1. Upload compressed MP3 to our Edge function (server-to-server to Google, zero CORS)
-    const uploadRes = await fetch("/api/upload", {
+    // 1. Start resumable upload session
+    const initRes = await fetch("/api/upload", {
       method: "POST",
       signal,
       headers: {
-        "Content-Type": "application/octet-stream",
-        "x-file-mime": mimeType,
+        "Content-Type": "application/json",
+        "x-upload-action": "start",
       },
-      body: audioBlob,
+      body: JSON.stringify({ mimeType, numBytes: audioBlob.size }),
     });
-
-    const uploadData = await uploadRes.json();
-    if (!uploadRes.ok || !uploadData.fileUri) {
-      throw new Error(uploadData.error || `Audio upload failed (${uploadRes.status}).`);
+    const initData = await parseJsonSafe(initRes);
+    if (!initRes.ok || !initData.uploadUrl) {
+      throw new Error(initData.error || "Could not start audio upload.");
     }
 
-    // 2. Transcribe via our Edge function
+    // 2. Upload audio in 2 MB chunks (exact multiple of 256 KB & under Vercel's 4.5 MB limit)
+    const CHUNK_SIZE = 2 * 1024 * 1024;
+    let offset = 0;
+    let fileUri = "";
+
+    while (offset < audioBlob.size) {
+      const end = Math.min(offset + CHUNK_SIZE, audioBlob.size);
+      const isLast = end >= audioBlob.size;
+      const chunk = audioBlob.slice(offset, end);
+
+      const chunkRes = await fetch("/api/upload", {
+        method: "POST",
+        signal,
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "x-upload-action": "chunk",
+          "x-upload-url": initData.uploadUrl,
+          "x-upload-offset": String(offset),
+          "x-upload-command": isLast ? "upload, finalize" : "upload",
+        },
+        body: chunk,
+      });
+
+      const chunkData = await parseJsonSafe(chunkRes);
+      if (!chunkRes.ok) {
+        throw new Error(chunkData.error || `Audio upload failed (${chunkRes.status}).`);
+      }
+
+      if (isLast) {
+        fileUri = chunkData.fileUri;
+      }
+      offset = end;
+    }
+
+    if (!fileUri) {
+      throw new Error("Audio upload finished, but no file reference was returned.");
+    }
+
+    // 3. Transcribe via Edge function
     const transcribeRes = await fetch("/api/transcribe", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       signal,
       body: JSON.stringify({
         modelName,
-        fileUri: uploadData.fileUri,
+        fileUri,
         mimeType,
         languageHint,
         questionsText,
       }),
     });
 
-    const resultData = await transcribeRes.json();
+    const resultData = await parseJsonSafe(transcribeRes);
     if (!transcribeRes.ok) {
       throw new Error(resultData.error || "Transcription failed.");
     }
