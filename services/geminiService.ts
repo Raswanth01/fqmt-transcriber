@@ -1,3 +1,4 @@
+import { upload } from "@vercel/blob/client";
 import { TranscriptionSegment } from "../types";
 
 function formatFriendlyError(error: any): string {
@@ -111,47 +112,20 @@ export async function transcribeAudio(
   try {
     const audioBlob = base64ToBlob(audioBase64, mimeType);
 
-    // 1. Start resumable upload session on Vercel (API key stays 100% hidden on server)
-    const initRes = await fetch("/api/upload", {
-      method: "POST",
-      signal,
-      headers: {
-        "Content-Type": "application/json",
-        "x-upload-action": "start",
-      },
-      body: JSON.stringify({ mimeType, numBytes: audioBlob.size }),
-    });
-    const initData = await parseJsonSafe(initRes);
-    if (!initRes.ok || !initData.uploadUrl) {
-      throw new Error(initData.error || "Could not start audio upload.");
-    }
-
-    // 2. Upload full MP3 directly from browser to Google's one-time uploadUrl
-    // (Bypasses Vercel's 4MB limit AND Google's 8MB chunk granularity rule; no API key in URL)
-    const uploadRes = await fetch(initData.uploadUrl, {
-      method: "POST",
-      signal,
-      headers: {
-        "X-Goog-Upload-Offset": "0",
-        "X-Goog-Upload-Command": "upload, finalize",
-      },
-      body: audioBlob,
+    // 1. Upload compressed MP3 directly to Vercel Blob (up to 100 MB, CORS-enabled)
+    const blob = await upload(`interview-${Date.now()}.mp3`, audioBlob, {
+      access: "public",
+      handleUploadUrl: "/api/upload",
     });
 
-    const uploadData = await parseJsonSafe(uploadRes);
-    const fileUri = uploadData?.file?.uri;
-    if (!uploadRes.ok || !fileUri) {
-      throw new Error(uploadData?.error?.message || `Audio upload failed (${uploadRes.status}).`);
-    }
-
-    // 3. Transcribe via Vercel Edge function
+    // 2. Transcribe via Edge function (reads blob -> uploads to Gemini -> deletes blob)
     const transcribeRes = await fetch("/api/transcribe", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       signal,
       body: JSON.stringify({
         modelName,
-        fileUri,
+        blobUrl: blob.url,
         mimeType,
         languageHint,
         questionsText,

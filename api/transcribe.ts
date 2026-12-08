@@ -1,4 +1,5 @@
 import { GoogleGenAI, Type } from "@google/genai";
+import { del } from "@vercel/blob";
 
 export const config = {
   runtime: "edge",
@@ -79,22 +80,71 @@ export default async function handler(req: Request) {
     );
   }
 
+  let blobUrlToClean = "";
+
   try {
     const {
       modelName = "gemini-3-flash-preview",
-      fileUri,
-      mimeType,
+      blobUrl,
+      mimeType = "audio/mp3",
       languageHint = "",
       questionsText = "",
     } = await req.json();
 
-    if (!fileUri) {
+    blobUrlToClean = blobUrl || "";
+
+    if (!blobUrl) {
       return new Response(
-        JSON.stringify({ error: "Missing uploaded audio file URI." }),
+        JSON.stringify({ error: "Missing uploaded audio blob URL." }),
         { status: 400, headers: { "Content-Type": "application/json" } }
       );
     }
 
+    // 1. Fetch the audio from Vercel Blob server-to-server
+    const audioRes = await fetch(blobUrl);
+    if (!audioRes.ok) {
+      throw new Error(`Failed to read uploaded audio (${audioRes.status}).`);
+    }
+    const audioBuffer = await audioRes.arrayBuffer();
+
+    // 2. Upload server-to-server to Google's Files API (no CORS, no 4.5MB limit)
+    const initRes = await fetch(
+      `https://generativelanguage.googleapis.com/upload/v1beta/files?key=${apiKey}`,
+      {
+        method: "POST",
+        headers: {
+          "X-Goog-Upload-Protocol": "resumable",
+          "X-Goog-Upload-Command": "start",
+          "X-Goog-Upload-Header-Content-Length": String(audioBuffer.byteLength),
+          "X-Goog-Upload-Header-Content-Type": mimeType,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ file: { display_name: "interview_audio.mp3" } }),
+      }
+    );
+
+    const uploadUrl = initRes.headers.get("x-goog-upload-url");
+    if (!initRes.ok || !uploadUrl) {
+      throw new Error(`Gemini file upload init failed (${initRes.status}).`);
+    }
+
+    const uploadRes = await fetch(uploadUrl, {
+      method: "POST",
+      headers: {
+        "Content-Length": String(audioBuffer.byteLength),
+        "X-Goog-Upload-Offset": "0",
+        "X-Goog-Upload-Command": "upload, finalize",
+      },
+      body: audioBuffer,
+    });
+
+    const uploadMeta = await uploadRes.json();
+    const fileUri = uploadMeta?.file?.uri;
+    if (!uploadRes.ok || !fileUri) {
+      throw new Error("Failed to transfer audio to Gemini.");
+    }
+
+    // 3. Run Gemini transcription
     const ai = new GoogleGenAI({ apiKey });
     const isGemini3 = String(modelName).includes("gemini-3");
 
@@ -148,7 +198,7 @@ export default async function handler(req: Request) {
       contents: [
         {
           parts: [
-            { fileData: { fileUri, mimeType: mimeType || "audio/mp3" } },
+            { fileData: { fileUri, mimeType } },
             { text: "Transcribe this interview and map all responses under the provided questions." },
           ],
         },
@@ -182,5 +232,11 @@ export default async function handler(req: Request) {
       JSON.stringify({ error: String(error?.message || error || "Server error") }),
       { status, headers: { "Content-Type": "application/json" } }
     );
+  } finally {
+    if (blobUrlToClean) {
+      try {
+        await del(blobUrlToClean);
+      } catch { /* ignore cleanup error */ }
+    }
   }
 }
