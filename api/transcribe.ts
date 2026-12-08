@@ -1,10 +1,6 @@
 import { GoogleGenAI, Type } from "@google/genai";
 import { del } from "@vercel/blob";
 
-export const config = {
-  runtime: "edge",
-};
-
 const SEGMENT_PROPERTIES_CORE = {
   startTime: {
     type: Type.STRING,
