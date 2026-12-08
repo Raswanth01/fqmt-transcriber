@@ -19,78 +19,96 @@ export default async function handler(req: Request) {
   }
 
   try {
-    const mimeType = req.headers.get("x-file-mime") || "audio/mp3";
-    const audioBuffer = await req.arrayBuffer();
+    const action = req.headers.get("x-upload-action") || "start";
 
-    if (!audioBuffer.byteLength) {
-      return new Response(
-        JSON.stringify({ error: "Empty audio payload received." }),
-        { status: 400, headers: { "Content-Type": "application/json" } }
+    // STEP A: Initialize resumable upload session (< 1 KB JSON)
+    if (action === "start") {
+      const { mimeType, numBytes } = await req.json();
+      const initRes = await fetch(
+        `https://generativelanguage.googleapis.com/upload/v1beta/files?key=${apiKey}`,
+        {
+          method: "POST",
+          headers: {
+            "X-Goog-Upload-Protocol": "resumable",
+            "X-Goog-Upload-Command": "start",
+            "X-Goog-Upload-Header-Content-Length": String(numBytes),
+            "X-Goog-Upload-Header-Content-Type": mimeType || "audio/mp3",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ file: { display_name: "interview_audio.mp3" } }),
+        }
       );
+
+      if (!initRes.ok) {
+        const errText = await initRes.text();
+        return new Response(
+          JSON.stringify({ error: `Upload init failed (${initRes.status}): ${errText}` }),
+          { status: initRes.status, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      const uploadUrl = initRes.headers.get("x-goog-upload-url");
+      if (!uploadUrl) {
+        return new Response(
+          JSON.stringify({ error: "Google did not return an upload URL." }),
+          { status: 502, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      return new Response(JSON.stringify({ uploadUrl }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
     }
 
-    // 1. Start resumable upload session server-side
-    const initRes = await fetch(
-      `https://generativelanguage.googleapis.com/upload/v1beta/files?key=${apiKey}`,
-      {
+    // STEP B: Forward each <= 3.5 MB chunk to Google's uploadUrl
+    if (action === "chunk") {
+      const uploadUrl = req.headers.get("x-upload-url");
+      const offset = req.headers.get("x-upload-offset") || "0";
+      const command = req.headers.get("x-upload-command") || "upload";
+
+      if (!uploadUrl) {
+        return new Response(
+          JSON.stringify({ error: "Missing x-upload-url header." }),
+          { status: 400, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      const chunkBuffer = await req.arrayBuffer();
+      const chunkRes = await fetch(uploadUrl, {
         method: "POST",
         headers: {
-          "X-Goog-Upload-Protocol": "resumable",
-          "X-Goog-Upload-Command": "start",
-          "X-Goog-Upload-Header-Content-Length": String(audioBuffer.byteLength),
-          "X-Goog-Upload-Header-Content-Type": mimeType,
-          "Content-Type": "application/json",
+          "Content-Length": String(chunkBuffer.byteLength),
+          "X-Goog-Upload-Offset": offset,
+          "X-Goog-Upload-Command": command,
         },
-        body: JSON.stringify({ file: { display_name: "interview_audio.mp3" } }),
+        body: chunkBuffer,
+      });
+
+      if (!chunkRes.ok) {
+        const errText = await chunkRes.text();
+        return new Response(
+          JSON.stringify({ error: `Chunk upload failed (${chunkRes.status}): ${errText}` }),
+          { status: chunkRes.status, headers: { "Content-Type": "application/json" } }
+        );
       }
-    );
 
-    if (!initRes.ok) {
-      const errText = await initRes.text();
-      return new Response(
-        JSON.stringify({ error: `Google upload init failed (${initRes.status}): ${errText}` }),
-        { status: initRes.status, headers: { "Content-Type": "application/json" } }
-      );
+      if (command.includes("finalize")) {
+        const meta = await chunkRes.json();
+        return new Response(JSON.stringify({ fileUri: meta?.file?.uri }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
     }
 
-    const uploadUrl = initRes.headers.get("x-goog-upload-url");
-    if (!uploadUrl) {
-      return new Response(
-        JSON.stringify({ error: "Google did not return an upload URL." }),
-        { status: 502, headers: { "Content-Type": "application/json" } }
-      );
-    }
-
-    // 2. Upload binary MP3 directly to Google server-to-server (no browser CORS!)
-    const uploadRes = await fetch(uploadUrl, {
-      method: "POST",
-      headers: {
-        "Content-Length": String(audioBuffer.byteLength),
-        "X-Goog-Upload-Offset": "0",
-        "X-Goog-Upload-Command": "upload, finalize",
-      },
-      body: audioBuffer,
-    });
-
-    if (!uploadRes.ok) {
-      const errText = await uploadRes.text();
-      return new Response(
-        JSON.stringify({ error: `Google file upload failed (${uploadRes.status}): ${errText}` }),
-        { status: uploadRes.status, headers: { "Content-Type": "application/json" } }
-      );
-    }
-
-    const meta = await uploadRes.json();
-    const fileUri = meta?.file?.uri;
-    if (!fileUri) {
-      return new Response(
-        JSON.stringify({ error: "No file URI returned by Google." }),
-        { status: 502, headers: { "Content-Type": "application/json" } }
-      );
-    }
-
-    return new Response(JSON.stringify({ fileUri }), {
-      status: 200,
+    return new Response(JSON.stringify({ error: "Invalid upload action." }), {
+      status: 400,
       headers: { "Content-Type": "application/json" },
     });
   } catch (err: any) {
