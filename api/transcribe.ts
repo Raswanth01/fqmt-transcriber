@@ -60,19 +60,12 @@ function tryRepairJson(jsonString: string): any {
   throw new Error("Response structure invalid and could not be repaired.");
 }
 
-export default async function handler(req: Request) {
-  if (req.method !== "POST") {
-    return new Response(JSON.stringify({ error: "Method not allowed" }), {
-      status: 405,
-      headers: { "Content-Type": "application/json" },
-    });
-  }
-
+export async function POST(req: Request): Promise<Response> {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
-    return new Response(
-      JSON.stringify({ error: "API_KEY missing on server" }),
-      { status: 500, headers: { "Content-Type": "application/json" } }
+    return Response.json(
+      { error: "API_KEY missing on server" },
+      { status: 500 }
     );
   }
 
@@ -90,9 +83,9 @@ export default async function handler(req: Request) {
     blobUrlToClean = blobUrl || "";
 
     if (!blobUrl) {
-      return new Response(
-        JSON.stringify({ error: "Missing uploaded audio blob URL." }),
-        { status: 400, headers: { "Content-Type": "application/json" } }
+      return Response.json(
+        { error: "Missing uploaded audio blob URL." },
+        { status: 400 }
       );
     }
 
@@ -186,7 +179,7 @@ export default async function handler(req: Request) {
     };
 
     if (isGemini3) {
-      requestConfig.thinkingConfig = { thinkingBudget: 2048 };
+      requestConfig.thinkingConfig = { thinkingBudget: 0 };
     }
 
     const response: any = await ai.models.generateContent({
@@ -218,15 +211,12 @@ export default async function handler(req: Request) {
       throw new Error("Empty response from Gemini");
     }
 
-    return new Response(
-      JSON.stringify({ segments: rawSegments }),
-      { status: 200, headers: { "Content-Type": "application/json" } }
-    );
+    return Response.json({ segments: rawSegments });
   } catch (error: any) {
     const status = error?.status || 500;
-    return new Response(
-      JSON.stringify({ error: String(error?.message || error || "Server error") }),
-      { status, headers: { "Content-Type": "application/json" } }
+    return Response.json(
+      { error: String(error?.message || error || "Server error") },
+      { status }
     );
   } finally {
     if (blobUrlToClean) {
