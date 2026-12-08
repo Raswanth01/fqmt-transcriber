@@ -1,9 +1,5 @@
 import { handleUpload, type HandleUploadBody } from "@vercel/blob/client";
 
-export const config = {
-  runtime: "edge",
-};
-
 export default async function handler(req: Request) {
   if (req.method !== "POST") {
     return new Response(JSON.stringify({ error: "Method not allowed" }), {
